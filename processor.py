@@ -1,16 +1,16 @@
 """
 processor.py
 
-Módulo de processamento para o pipeline diário:
-- Decodificação e rastreio de URLs canônicas.
-- Agrupamento léxico veloz via rapidfuzz (sem PyTorch/BGE-M3).
-- Validação factual com rejeição estrita de barreiras antibot (Bloomberg/Cloudflare).
-- Extração resiliente em cascata: Fast HTTP seguido de Playwright Stealth.
+Módulo de processamento do monitoramento semanal de mercado:
+- Normalização de diacríticos e decodificação de URLs canônicas do Google News.
+- Varredura RSS com validação temporal estrita (janela de 180 horas / 7 dias).
+- Agrupamento semântico translinguístico via embeddings ONNX (FastEmbed) isolado por tema.
+- Validação factual com bloqueio preventivo de páginas anti-bot (Cloudflare/Bloomberg/Akamai).
+- Extração de texto integral em cascata: Fast HTTP seguido de Playwright Stealth.
 """
 
 import asyncio
 import base64
-import concurrent.futures
 from datetime import datetime, timezone
 import email.utils
 import gc
@@ -18,7 +18,6 @@ import os
 import random
 import re
 import sys
-import time
 from typing import Dict, List, Optional, Tuple
 import types
 import unicodedata
@@ -34,8 +33,8 @@ import requests
 import selectolax.lexbor
 import trafilatura
 
-# Redireciona o backend obsoleto (Modest) para o backend Lexbor no selectolax
-# Elimina corrupcao de memoria C (munmap_chunk) sob execucao multi-thread
+# Redireciona o backend legado (Modest) para o backend Lexbor no selectolax,
+# prevenindo corrupção de memória C (munmap_chunk) sob execução concorrente.
 if "selectolax.parser" not in sys.modules:
     _mod_compat = types.ModuleType("selectolax.parser")
     _mod_compat.HTMLParser = selectolax.lexbor.LexborHTMLParser
@@ -55,10 +54,10 @@ TAMANHO_MINIMO_TEXTO = 150
 
 DOMINIOS_MIDIA = {
     "youtube.com", "youtu.be", "spotify.com", "open.spotify.com",
-    "soundcloud.com", "vimeo.com", "globoplay.globo.com", "podcasts.apple.com"
+    "soundcloud.com", "vimeo.com", "globoplay.globo.com", "podcasts.apple.com",
 }
 DOMINIOS_FECHADOS = {
-    "twitter.com", "x.com", "facebook.com", "instagram.com", "linkedin.com"
+    "twitter.com", "x.com", "facebook.com", "instagram.com", "linkedin.com",
 }
 
 PADROES_ANTIBOT = [
@@ -104,36 +103,13 @@ STOPWORDS_TITULO = {
     "by", "from", "up", "about", "into", "over", "after", "o", "a", "os", "as", "um",
     "uma", "de", "da", "do", "em", "para", "com", "por", "sobre", "el", "la", "los",
     "las", "en", "por", "para", "con", "del", "al", "der", "die", "das", "und", "im",
-    "le", "les", "des", "pour", "dans", "sur", "que", "is", "are", "was", "were"
+    "le", "les", "des", "pour", "dans", "sur", "que", "is", "are", "was", "were",
 }
 
-
-def normalizar_nome_tema(tema: str) -> str:
-    """Normaliza texto removendo diacríticos e gerando slug legível."""
-    nfkd = unicodedata.normalize("NFKD", tema)
-    sem_acento = "".join([c for c in nfkd if not unicodedata.combining(c)])
-    limpo = re.sub(r"[^\w\s-]", "", sem_acento).strip().lower()
-    return re.sub(r"[\s-]+", "_", limpo)
-
-
-def classificar_url_terminal(url: str) -> Optional[str]:
-    """Identifica páginas não textuais, redes fechadas ou redirecionamentos para raiz."""
-    if not url or not isinstance(url, str):
-        return None
-    try:
-        parsed = urllib.parse.urlparse(url.lower())
-        netloc = parsed.netloc.replace("www.", "")
-        if any(netloc == d or netloc.endswith("." + d) for d in DOMINIOS_MIDIA):
-            return "CONTEUDO_MIDIA"
-        if any(netloc == d or netloc.endswith("." + d) for d in DOMINIOS_FECHADOS):
-            return "PLATAFORMA_FECHADA"
-        path = parsed.path.strip("/")
-        if not path or path in ["index.html", "index.php", "home", "noticias", "economia", "politica"]:
-            if not parsed.query:
-                return "REDIRECT_HOMEPAGE"
-    except Exception:
-        pass
-    return None
+REGEX_MARCOS_NUMERICOS = re.compile(
+    r"\b(?:[1-4]\s*[tTqQ]\s*\d{2,4}|[1-4][º°]?\s*tri(?:mestre)?|\d+(?:[.,]\d+)?%?)\b",
+    re.IGNORECASE,
+)
 
 
 def _remover_acentos(texto: str) -> str:
@@ -142,8 +118,32 @@ def _remover_acentos(texto: str) -> str:
     return "".join(c for c in nfkd if not unicodedata.combining(c))
 
 
+def normalizar_nome_tema(tema: str) -> str:
+    """Normaliza o identificador do tema para padrão slug ASCII."""
+    sem_acento = _remover_acentos(tema)
+    limpo = re.sub(r"[^\w\s-]", "", sem_acento).strip().lower()
+    return re.sub(r"[\s-]+", "_", limpo)
+
+
+def classificar_url_terminal(url: str) -> Optional[str]:
+    """Identifica páginas não textuais, redes fechadas ou redirecionamentos para raiz."""
+    if not url or not isinstance(url, str):
+        return None
+    parsed = urllib.parse.urlparse(url.lower())
+    netloc = parsed.netloc.replace("www.", "")
+    if any(netloc == d or netloc.endswith("." + d) for d in DOMINIOS_MIDIA):
+        return "CONTEUDO_MIDIA"
+    if any(netloc == d or netloc.endswith("." + d) for d in DOMINIOS_FECHADOS):
+        return "PLATAFORMA_FECHADA"
+    path = parsed.path.strip("/")
+    if not path or path in ["index.html", "index.php", "home", "noticias", "economia", "politica"]:
+        if not parsed.query:
+            return "REDIRECT_HOMEPAGE"
+    return None
+
+
 def validar_integridade_factual(titulo: str, texto: Optional[str]) -> Tuple[bool, str]:
-    """Valida volume de texto, assinaturas de bloqueio e sobreposição normalizada título-corpo."""
+    """Valida volume mínimo de texto, assinaturas anti-bot e sobreposição normalizada título-corpo."""
     if not texto or len(texto.strip()) < TAMANHO_MINIMO_TEXTO:
         return False, "TEXTO_MUITO_CURTO"
 
@@ -176,7 +176,7 @@ def decode_token_offline(token: str) -> Optional[str]:
             url_str = url_bytes.decode("utf-8", errors="ignore")
             if "google.com" not in url_str and "schema.org" not in url_str and len(url_str) > 15:
                 return url_str
-    except Exception:
+    except (ValueError, UnicodeDecodeError):
         pass
     return None
 
@@ -184,7 +184,7 @@ def decode_token_offline(token: str) -> Optional[str]:
 def resolve_publisher_url(google_news_url: str) -> str:
     """
     Decodifica URL primária do Google News combinando rotina Base64 offline
-    e resolução RPC via biblioteca externa com motor Lexbor nativo.
+    e resolução RPC via googlenewsdecoder com motor Lexbor nativo.
     """
     if not google_news_url or "news.google.com" not in google_news_url:
         return google_news_url
@@ -201,9 +201,12 @@ def resolve_publisher_url(google_news_url: str) -> str:
         return google_news_url
 
     try:
-        res = fn_decode(google_news_url)
-    except TypeError:
-        res = fn_decode(google_news_url, interval=0.1)
+        try:
+            res = fn_decode(google_news_url)
+        except TypeError:
+            res = fn_decode(google_news_url, interval=0.1)
+    except (requests.exceptions.RequestException, ValueError, KeyError):
+        return google_news_url
 
     decoded = res.get("decoded_url") if isinstance(res, dict) else res
     if decoded and isinstance(decoded, str) and decoded.startswith("http") and "news.google.com" not in decoded:
@@ -223,10 +226,23 @@ def build_rss_query(base_term: str, excluded_terms: list, preferred_domains: lis
     return " ".join(parts)
 
 
+def _converter_data_rss(data_str: str) -> Optional[datetime]:
+    """Converte data RFC 2822 ou ISO em datetime UTC."""
+    if not data_str:
+        return None
+    texto = data_str.strip()
+    if re.match(r"^\d{4}-\d{2}-\d{2}", texto):
+        return datetime.fromisoformat(texto[:10]).replace(tzinfo=timezone.utc)
+    dt = email.utils.parsedate_to_datetime(texto)
+    if dt is not None and dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 def fetch_rss_feed(query: str, hl: str, gl: str, timeout: int = 6) -> list:
     """
-    Extrai feeds do Google News RSS aplicando filtro temporal estrito de 36 horas.
-    Elimina matérias re-indexadas pelo Google News que possuem data de publicação fria.
+    Extrai feeds do Google News RSS aplicando filtro temporal estrito de 180 horas
+    (janela semanal de 7 dias + margem de fusos horários).
     """
     encoded_query = urllib.parse.quote(query)
     ceid = f"{hl.upper()}:{gl.upper()}"
@@ -244,16 +260,12 @@ def fetch_rss_feed(query: str, hl: str, gl: str, timeout: int = 6) -> list:
         for item in root.findall(".//channel/item"):
             data_raw = (item.find("pubDate").text or "").strip() if item.find("pubDate") is not None else ""
 
-            # Validação temporal RFC 2822 estrita (janela de 36h)
             if data_raw:
-                try:
-                    dt_noticia = email.utils.parsedate_to_datetime(data_raw)
+                dt_noticia = _converter_data_rss(data_raw)
+                if dt_noticia is not None:
                     idade_horas = (agora_utc - dt_noticia).total_seconds() / 3600.0
-                    # Descarta se tiver mais de 36h ou data futura inconsistente (> 3h à frente)
                     if idade_horas > 180.0 or idade_horas < -3.0:
                         continue
-                except (ValueError, TypeError):
-                    pass
 
             feed_items.append({
                 "titulo": (item.find("title").text or "").strip(),
@@ -268,7 +280,7 @@ def fetch_rss_feed(query: str, hl: str, gl: str, timeout: int = 6) -> list:
 
 
 def scrape_article_text(url: str, timeout: int = 5) -> Tuple[Optional[str], str, str]:
-    """Estágio 1: Extração rápida via requests e Trafilatura."""
+    """Estágio 1: Extração rápida via requests e Trafilatura com fallback para BeautifulSoup."""
     real_url = resolve_publisher_url(url)
     if "news.google.com" in real_url:
         return None, "FALHA_DECODIFICACAO_URL", real_url
@@ -305,14 +317,6 @@ def scrape_article_text(url: str, timeout: int = 5) -> Tuple[Optional[str], str,
     return (text.strip() if text else None), "SUCESSO", resp.url
 
 
-# Substituir cluster_articles_rapido (linhas 255-301) por:
-
-REGEX_MARCOS_NUMERICOS = re.compile(
-    r"\b(?:[1-4]\s*[tTqQ]\s*\d{2,4}|[1-4][º°]?\s*tri(?:mestre)?|\d+(?:[.,]\d+)?%?)\b",
-    re.IGNORECASE,
-)
-
-
 def _limpar_titulo_rss(titulo: str) -> str:
     """Remove o sufixo ' - Veículo' anexado pelo Google News RSS."""
     if not titulo:
@@ -323,27 +327,14 @@ def _limpar_titulo_rss(titulo: str) -> str:
     return titulo.strip()
 
 
-def _converter_data_rss(data_str: str) -> Optional[datetime]:
-    """Converte data RFC 2822 ou ISO em datetime UTC."""
-    if not data_str:
-        return None
-    texto = data_str.strip()
-    if re.match(r"^\d{4}-\d{2}-\d{2}", texto):
-        return datetime.fromisoformat(texto[:10]).replace(tzinfo=timezone.utc)
-    dt = email.utils.parsedate_to_datetime(texto)
-    if dt is not None and dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
 def cluster_articles_rapido(
     raw_articles: list,
     similarity_threshold: float = 92.0,
     prefixo_id: str = "CLUS",
 ) -> list:
     """
-    Deduplica URLs idênticas e agrupa apenas republicações literais na janela de 24h
-    com cifras e trimestres idênticos, delegando a deduplicação semântica à plataforma.
+    Deduplica URLs idênticas e agrupa republicações literais na janela de 24h
+    com cifras e trimestres idênticos (modo léxico auxiliar sem ONNX).
     """
     if not raw_articles:
         return []
@@ -415,7 +406,7 @@ def cluster_articles_rapido(
 
 
 def process_cluster_with_fallback(cluster: dict, timeout: int = 6) -> dict:
-    """Tenta iterativamente extrair o texto de cada link do cluster até obter sucesso validado."""
+    """Itera sequencialmente por todos os links do cluster até obter extração validada."""
     urls_to_try = [cluster["url_primaria"]]
     for esp in cluster.get("urls_espelho", []):
         if esp and esp not in urls_to_try:
@@ -490,7 +481,7 @@ def process_cluster_with_fallback(cluster: dict, timeout: int = 6) -> dict:
 
 
 async def _navegar_playwright_item(context, item: dict) -> dict:
-    """Navegação controlada via headless browser para resgate de matérias bloqueadas."""
+    """Estágio 2: Navegação controlada via headless browser para resgate de matérias bloqueadas."""
     url_primaria = item.get("url_canonica_resolvida") or item.get("url_utilizada") or ""
     candidatas = [url_primaria] if url_primaria else []
     for esp in item.get("urls_espelho_disponiveis", []):
@@ -558,7 +549,7 @@ async def _navegar_playwright_item(context, item: dict) -> dict:
                 return extraido.strip() if extraido else None
 
             text = await asyncio.to_thread(_parse_conteudo, html_content)
-            
+
             apto, motivo = validar_integridade_factual(titulo, text)
             if apto:
                 item["texto_completo"] = text.strip()
@@ -591,7 +582,7 @@ async def _navegar_playwright_item(context, item: dict) -> dict:
 
 
 async def processar_bloqueados_playwright(itens_bloqueados: list) -> list:
-    """Pool assíncrono para execução do Playwright em paralelo."""
+    """Pool assíncrono restrito a 2 páginas simultâneas para resgate via Playwright."""
     if not itens_bloqueados:
         return []
     async with async_playwright() as p:
@@ -618,7 +609,7 @@ async def processar_bloqueados_playwright(itens_bloqueados: list) -> list:
 
 
 def executar_fallback_playwright(itens_bloqueados: list) -> list:
-    """Interface síncrona padronizada para acionamento do Playwright."""
+    """Interface síncrona padronizada para acionamento do loop assíncrono do Playwright."""
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
@@ -634,25 +625,23 @@ def cluster_articles_semantico(
     batch_size: int = 256,
 ) -> list:
     """
-    Agrupamento semantico translinguistico com modelo denso multilíngue.
-    Utiliza pesos INT8 ONNX em CPU via FastEmbed, dispensando runtime PyTorch.
-    Mapeia relacoes semanticas cross-lingual (ex: ingles, espanhol, CJK) 
-    atraves de similaridade de cosseno normalizada com complexidade O(N * C).
+    Agrupamento semântico translinguístico com modelo denso multilíngue INT8 ONNX
+    via FastEmbed, isolado por tema e com desalocação explícita de memória.
     """
     if not raw_articles:
         return []
 
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
     from fastembed import TextEmbedding
 
-    # 1. Deduplicacao estrita por link para suprimir URLs identicas coletadas em multiplos termos
     vistos_links = set()
     artigos_unicos = []
     for art in raw_articles:
-        lnk = art.get("link", "").strip()
-        if lnk and lnk in vistos_links:
+        lnk_norm = art.get("link", "").split("?")[0].strip().rstrip("/").lower()
+        if lnk_norm and lnk_norm in vistos_links:
             continue
-        if lnk:
-            vistos_links.add(lnk)
+        if lnk_norm:
+            vistos_links.add(lnk_norm)
         artigos_unicos.append(art)
 
     total = len(artigos_unicos)
@@ -661,17 +650,14 @@ def cluster_articles_semantico(
 
     titulos = [a.get("titulo", "").strip() for a in artigos_unicos]
 
-    # 2. Inferencia vetorial local ONNX (modelo 384 dimensoes multilingue)
     model = TextEmbedding(model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
     embeddings_gen = model.embed(titulos, batch_size=batch_size)
     embeddings = np.array(list(embeddings_gen), dtype=np.float32)
 
-    # 3. Normalizacao L2 unitaria para conversao de produto escalar em similaridade de cosseno estrita
     normas = np.linalg.norm(embeddings, axis=1, keepdims=True)
     normas[normas == 0.0] = 1.0
     embeddings = embeddings / normas
 
-    # 4. Agrupamento guloso vetorizado: produto matricial do lider contra itens remanescentes
     visitados = np.zeros(total, dtype=bool)
     clusters = []
 
@@ -681,7 +667,6 @@ def cluster_articles_semantico(
 
         visitados[i] = True
         vetor_lider = embeddings[i]
-
         indices_restantes = np.where(~visitados)[0]
 
         if len(indices_restantes) > 0:
